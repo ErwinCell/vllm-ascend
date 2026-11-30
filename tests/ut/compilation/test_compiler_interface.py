@@ -1,10 +1,11 @@
-"""Tests for static kernel sym_range selection in _configure_backend."""
+"""Tests for the Ascend compiler interface."""
 
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from vllm.config.compilation import CUDAGraphMode
 
 _installed_stub_names: tuple[str, ...] = ()
@@ -29,7 +30,7 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend  # noqa: E402
+from vllm_ascend.compilation import compiler_interface  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -54,7 +55,7 @@ def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
     def process_kwargs_options(config, payload):
         options.update(payload["options"])
 
-    _configure_backend(
+    compiler_interface._configure_backend(
         SimpleNamespace(),
         ascend_compilation_config,
         vllm_config,
@@ -117,7 +118,9 @@ def test_sym_range_covers_split_prefill_and_decode_grids():
     def process_kwargs_options(config, payload):
         captured.update(payload["options"])
 
-    _configure_backend(SimpleNamespace(), ascend_compilation_config, vllm_config, process_kwargs_options)
+    compiler_interface._configure_backend(
+        SimpleNamespace(), ascend_compilation_config, vllm_config, process_kwargs_options
+    )
     assert captured["_vllm_aclnn_static_kernel_sym_range"] == [1024, 2048, 16]
 
 
@@ -126,3 +129,44 @@ def test_super_kernel_options_enabled():
 
     assert options["super_kernel_optimize"] is True
     assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
+
+
+@pytest.mark.parametrize("entry", ["npugraph_ex", "fusion_pass", "missing_cache_file"])
+@pytest.mark.parametrize(("has_triton", "supported"), [(True, True), (True, False), (False, True)])
+def test_row_padding_rewrite_matches_cache_factor(monkeypatch, tmp_path, entry, has_triton, supported):
+    opts = SimpleNamespace(
+        enable_npugraph_ex=entry != "fusion_pass", enable_static_kernel=False, enable_super_kernel=False
+    )
+    monkeypatch.setattr(
+        compiler_interface, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=opts)
+    )
+    monkeypatch.setattr(compiler_interface, "HAS_TRITON", has_triton)
+    profile = MagicMock()
+    profile.supports.return_value = supported
+    monkeypatch.setattr(compiler_interface, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(compiler_interface.torch_npu, "__version__", "test", raising=False)
+    rewrite = MagicMock()
+    monkeypatch.setattr(compiler_interface, "rewrite_output_row_padding", rewrite)
+    backend = MagicMock(return_value=(torch.neg, None))
+    backend_name = "npugraph_ex_compile" if opts.enable_npugraph_ex else "fusion_pass_compile"
+    monkeypatch.setattr(compiler_interface, backend_name, backend)
+    compiler = compiler_interface.AscendCompiler()
+    enabled = has_triton and supported
+    assert compiler.compile_factors(MagicMock())["small_row_padding"] is enabled
+
+    graph = torch.fx.symbolic_trace(torch.nn.Identity())
+    inputs = [torch.zeros(1)]
+    if entry == "missing_cache_file":
+        compiled = compiler.load(("pad", str(tmp_path / "missing")), graph, inputs, 0, MagicMock())
+    else:
+        compiled, _ = compiler.compile(graph, inputs, {}, MagicMock(), key="pad")
+
+    assert compiled is torch.neg
+    copied_graph = backend.call_args.args[0]
+    assert copied_graph is not graph
+    if enabled:
+        rewrite.assert_called_once_with(copied_graph)
+    else:
+        rewrite.assert_not_called()
+    if has_triton:
+        profile.supports.assert_called_with(compiler_interface.HardwareCapability.SMALL_ROW_PAD)

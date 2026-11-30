@@ -26,6 +26,7 @@ import torch
 import torch.fx as fx
 import torch_npu
 from torch._dynamo.backends.common import aot_autograd
+from torch._guards import detect_fake_mode
 from torch._inductor.compile_fx import graph_returns_tuple, make_graph_return_tuple
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx import GraphModule
@@ -33,10 +34,13 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
 from vllm.logger import logger
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
+from vllm_ascend.compilation.passes.output_row_padding import rewrite_output_row_padding
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
 
@@ -239,6 +243,22 @@ def npugraph_ex_compile(
         return compiled_fn, None
 
 
+def _prepare_compile_inputs(graph: GraphModule, example_inputs: list[Any]) -> tuple[GraphModule, list[Any]]:
+    # Backends may mutate the graph when normalizing its return value.
+    graph = copy.deepcopy(graph)
+    if HAS_TRITON and get_current_hardware_profile().supports(HardwareCapability.SMALL_ROW_PAD):
+        rewrite_output_row_padding(graph)
+    current_fake_mode = detect_fake_mode()
+    if current_fake_mode is not None:
+        example_inputs = [
+            current_fake_mode.from_tensor(inp)
+            if isinstance(inp, torch.Tensor) and hasattr(inp, "fake_mode") and inp.fake_mode is not current_fake_mode
+            else inp
+            for inp in example_inputs
+        ]
+    return graph, example_inputs
+
+
 class AscendCompiler(CompilerInterface):
     """
     AscendCompiler is a custom compiler interface for the Ascend platform.
@@ -257,6 +277,8 @@ class AscendCompiler(CompilerInterface):
             "enable_npugraph_ex": ascend_compilation_config.enable_npugraph_ex,
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
+            "small_row_padding": HAS_TRITON
+            and get_current_hardware_profile().supports(HardwareCapability.SMALL_ROW_PAD),
         }
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
@@ -277,24 +299,7 @@ class AscendCompiler(CompilerInterface):
         compile_range: Range,
         key: str | None = None,
     ) -> tuple[Callable | None, Any | None]:
-        # inductor can inplace modify the graph, so we need to copy it
-        # see https://github.com/pytorch/pytorch/issues/138980
-        graph = copy.deepcopy(graph)
-
-        from torch._guards import detect_fake_mode
-
-        current_fake_mode = detect_fake_mode()
-        if current_fake_mode is not None:
-            example_inputs = [
-                current_fake_mode.from_tensor(inp)
-                if (
-                    isinstance(inp, torch.Tensor)
-                    and hasattr(inp, "fake_mode")
-                    and inp.fake_mode is not current_fake_mode
-                )
-                else inp
-                for inp in example_inputs
-            ]
+        graph, example_inputs = _prepare_compile_inputs(graph, example_inputs)
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex:
@@ -328,25 +333,7 @@ class AscendCompiler(CompilerInterface):
                 "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
                 key,
             )
-            # Mirror the same pre-processing done in compile(): deepcopy the graph
-            # to prevent make_graph_return_tuple from mutating the caller's copy,
-            # and re-wrap FakeTensor inputs under the current fake mode to avoid
-            # "fake mode mismatch" in aot_module_simplified.
-            graph = copy.deepcopy(graph)
-            from torch._guards import detect_fake_mode
-
-            current_fake_mode = detect_fake_mode()
-            if current_fake_mode is not None:
-                example_inputs = [
-                    current_fake_mode.from_tensor(inp)
-                    if (
-                        isinstance(inp, torch.Tensor)
-                        and hasattr(inp, "fake_mode")
-                        and inp.fake_mode is not current_fake_mode
-                    )
-                    else inp
-                    for inp in example_inputs
-                ]
+            graph, example_inputs = _prepare_compile_inputs(graph, example_inputs)
             ascend_compilation_config = get_ascend_config().ascend_compilation_config
             assert hasattr(self, "vllm_config")
             compiled_fn, _ = npugraph_ex_compile(
