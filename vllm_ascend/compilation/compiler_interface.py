@@ -36,6 +36,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
+from vllm_ascend.compilation.passes.mla_output_padding import fuse_mla_output_padding
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
@@ -257,6 +258,7 @@ class AscendCompiler(CompilerInterface):
             "enable_npugraph_ex": ascend_compilation_config.enable_npugraph_ex,
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
+            "mla_output_padding": True,
         }
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
@@ -280,6 +282,8 @@ class AscendCompiler(CompilerInterface):
         # inductor can inplace modify the graph, so we need to copy it
         # see https://github.com/pytorch/pytorch/issues/138980
         graph = copy.deepcopy(graph)
+        if hasattr(self, "vllm_config"):
+            fuse_mla_output_padding(graph, self.vllm_config.compilation_config.static_forward_context)
 
         from torch._guards import detect_fake_mode
 
@@ -333,6 +337,8 @@ class AscendCompiler(CompilerInterface):
             # and re-wrap FakeTensor inputs under the current fake mode to avoid
             # "fake mode mismatch" in aot_module_simplified.
             graph = copy.deepcopy(graph)
+            if hasattr(self, "vllm_config"):
+                fuse_mla_output_padding(graph, self.vllm_config.compilation_config.static_forward_context)
             from torch._guards import detect_fake_mode
 
             current_fake_mode = detect_fake_mode()

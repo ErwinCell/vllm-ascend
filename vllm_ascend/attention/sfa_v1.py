@@ -75,6 +75,7 @@ from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
+from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
@@ -2104,7 +2105,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         self,
         attn_output: torch.Tensor,
         output: torch.Tensor,
+        *,
+        pad_output: bool = False,
     ) -> torch.Tensor:
+        if pad_output:
+            return pad_rows(self.o_proj(attn_output)[0], output.shape[0], out=output)
         if self._parallel_o_proj is not None:
             return self._parallel_o_proj.forward(attn_output, output)
         return self._project_o_proj_full(attn_output, output)
@@ -2264,6 +2269,23 @@ class AscendSFAImpl(MLAAttentionImpl):
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
+    def supports_output_padding(self) -> bool:
+        return (
+            getattr(self.forward, "__func__", None) is AscendSFAImpl.forward
+            and self._parallel_o_proj is None
+            and not self._decode_o_proj_out
+        )
+
+    def forward_padded(self, layer_name, hidden_states, kv_cache, attn_metadata, output, logical_rows):
+        # Preserve specialized forward lifecycles when an implementation changes.
+        if self.supports_output_padding():
+            return self._forward_impl(
+                layer_name, hidden_states, kv_cache, attn_metadata, output, logical_rows=logical_rows
+            )
+        self.forward(layer_name, hidden_states, kv_cache, attn_metadata, output[:logical_rows])
+        output[logical_rows:].zero_()
+        return output
+
     def _forward_impl(
         self,
         layer_name,
@@ -2271,6 +2293,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: M,
         output: torch.Tensor | None = None,
+        logical_rows: int | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
         if self.enable_sparse_sfa_turboquant:
@@ -2505,16 +2528,26 @@ class AscendSFAImpl(MLAAttentionImpl):
             else:
                 gate = self.g_proj(gate_hidden_states.contiguous())[0]
             flash_attention_gate(attn_output, gate)
-        dst = output[:num_input_tokens]
-        if o_capacity is not None:
-            self._project_finegrained_o(attn_output, dst, o_capacity)
-        elif not (
-            self._decode_o_proj_out
-            and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
-            and isinstance(self.o_proj, AscendRowParallelLinear)
-            and self.o_proj.try_forward_into(attn_output, dst)
+        if (
+            logical_rows == num_input_tokens
+            and self._parallel_o_proj is None
+            and o_capacity is None
+            and not self._decode_o_proj_out
         ):
-            self._finalize_o_proj(attn_output, dst)
+            self._finalize_o_proj(attn_output, output, pad_output=True)
+        else:
+            dst = output[:num_input_tokens]
+            if o_capacity is not None:
+                self._project_finegrained_o(attn_output, dst, o_capacity)
+            elif not (
+                self._decode_o_proj_out
+                and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+                and isinstance(self.o_proj, AscendRowParallelLinear)
+                and self.o_proj.try_forward_into(attn_output, dst)
+            ):
+                self._finalize_o_proj(attn_output, dst)
+            if logical_rows is not None:
+                output[logical_rows:].zero_()
 
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 

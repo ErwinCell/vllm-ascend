@@ -313,6 +313,7 @@ def mla_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    logical_rows: int | None = None,
 ) -> None:
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
@@ -321,7 +322,11 @@ def mla_forward(
     else:
         attn_metadata = forward_context.attn_metadata
     kv_cache = self.mla_attn.kv_cache
-    self.mla_attn.impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
+    impl = self.mla_attn.impl
+    if logical_rows is None:
+        impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
+    else:
+        impl.forward_padded(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output, logical_rows)
     return
 
 
@@ -329,6 +334,7 @@ def mla_forward_fake(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    logical_rows: int | None = None,
 ) -> None:
     return
 
