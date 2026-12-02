@@ -65,8 +65,13 @@ class TestGraphFusionPassManagerConfig(TestBase):
                 "vllm_ascend.compilation.passes.mm_reduce_scatter_fusion_pass.get_tp_group",
                 return_value=MagicMock(unique_name="tp:0"),
             ),
+            patch(
+                "vllm_ascend.compilation.passes.row_padding_reduce_scatter_pass.RowPaddingReduceScatterPass"
+            ) as row_padding_pass,
         ):
             manager = GraphFusionPassManager()
             manager.configure(vllm_config)
 
-        self.assertEqual(len(manager.passes), 1)
+        self.assertEqual(len(manager.passes), 2)
+        self.assertIs(manager.passes[1], row_padding_pass.return_value)
+        row_padding_pass.assert_called_once_with(vllm_config)

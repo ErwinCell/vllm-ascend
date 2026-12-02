@@ -13,6 +13,8 @@ from vllm.distributed import (
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ops.triton.pad_rows import pad_rows
+
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
     device_communicator = get_tp_group().device_communicator
@@ -64,21 +66,22 @@ def sp_shard(x: torch.Tensor) -> torch.Tensor:
     return torch.ops.vllm.ascend_sp_shard_impl(x)
 
 
-def _ascend_sp_reduce_scatter_impl(x: torch.Tensor) -> torch.Tensor:
+def _ascend_sp_reduce_scatter_impl(x: torch.Tensor, use_custom_collective: bool = True) -> torch.Tensor:
     """Pad rows to the TP multiple, then reduce-scatter across TP ranks."""
     tp_size = get_tensor_model_parallel_world_size()
     sp_pad = (-x.shape[0]) % tp_size
     # Avoid copying the full input when its token count is already aligned.
     if sp_pad > 0:
-        pad_shape = [sp_pad, x.shape[1]]
-        x = torch.cat([x, x.new_zeros(pad_shape)], dim=0)
-    output = _custom_collective("custom_reduce_scatter", x)
-    if output is not None:
-        return output
+        x = pad_rows(x, x.shape[0] + sp_pad)
+    # A rewritten native reduce-scatter must keep its original communicator.
+    if use_custom_collective:
+        output = _custom_collective("custom_reduce_scatter", x)
+        if output is not None:
+            return output
     return tensor_model_parallel_reduce_scatter(x, 0)
 
 
-def _ascend_sp_reduce_scatter_fake(x: torch.Tensor) -> torch.Tensor:
+def _ascend_sp_reduce_scatter_fake(x: torch.Tensor, use_custom_collective: bool = True) -> torch.Tensor:
     tp_size = get_tensor_model_parallel_world_size()
     return torch.empty(
         [cdiv(x.shape[0], tp_size), x.shape[1]],

@@ -25,7 +25,6 @@ import regex as re
 import torch
 import torch.distributed
 import torch.distributed as dist
-import torch.nn as nn
 import torch_npu
 from torch.nn.functional import pad
 from vllm.config import get_current_vllm_config_or_none
@@ -426,7 +425,7 @@ def enable_fusion_gmmswigluquant():
 # buffer), and the zero block is never written after allocation, so the
 # zero-tail property is structural — no cross-call bookkeeping.
 
-# (width..., dtype, device) -> zero block of [tp_size, width...]. Both MoE
+# (width..., dtype, device, capacity) -> zero block of [tp_size, width...]. Both MoE
 # prepare paths pad to a multiple of tp_size by fewer than tp_size rows (MC2
 # pads the local token count up to the DP-uniform padded_num_tokens; All2All
 # pads up to exactly tp_size), so one tp_size-row block per tensor width
@@ -435,10 +434,10 @@ def enable_fusion_gmmswigluquant():
 #
 # Outside a worker context there is no current vllm config (e.g. unit tests
 # calling prepare() directly): tp_size then reads as 0 and every pad takes
-# the F.pad fallback below.
+# the uncached concatenation below.
 #
 # A pad wider than tp_size can only happen outside that invariant (e.g. an
-# eager call with zero tokens); it falls back to plain `nn.functional.pad`
+# eager call with zero tokens); it uses a fresh zero block
 # instead of growing the entry, keeping the cache static.
 #
 # Memory footprint: the key drops the token dim, so the cache holds one entry
@@ -458,8 +457,8 @@ def _pad_tokens_with_cat(x: torch.Tensor, padded_len: int) -> torch.Tensor:
     vllm_config = get_current_vllm_config_or_none()
     tp_size = vllm_config.parallel_config.tensor_parallel_size if vllm_config is not None else 0
     if pad_rows > tp_size:
-        return nn.functional.pad(x, (0, 0, 0, pad_rows))
-    key = (*x.shape[1:], x.dtype, str(x.device))
+        return torch.cat([x, x.new_zeros((pad_rows, *x.shape[1:]))], dim=0)
+    key = (*x.shape[1:], x.dtype, str(x.device), tp_size)
     zero_block = _PAD_ZERO_BLOCKS.get(key)
     if zero_block is None:
         zero_block = torch.zeros((tp_size, *x.shape[1:]), dtype=x.dtype, device=x.device)

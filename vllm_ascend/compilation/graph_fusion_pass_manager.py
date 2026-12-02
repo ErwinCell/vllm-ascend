@@ -77,3 +77,8 @@ class GraphFusionPassManager:
             from .passes.mm_reduce_scatter_fusion_pass import MatmulReduceScatterFusionPass
 
             self.passes.append(MatmulReduceScatterFusionPass(config))
+
+        if fuse_gemm_comms:
+            from .passes.row_padding_reduce_scatter_pass import RowPaddingReduceScatterPass
+
+            self.passes.append(RowPaddingReduceScatterPass(config))
