@@ -45,8 +45,8 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
 )
-from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
+from vllm_ascend.ops.padding import pad_rows
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -794,7 +794,7 @@ class AscendSharedExperts:
         tp_size = tp_group.world_size
         pad_size = (tp_size - original_num_tokens % tp_size) % tp_size
         if pad_size > 0:
-            hidden_states = _pad_tokens_with_cat(hidden_states, original_num_tokens + pad_size)
+            hidden_states = pad_rows(hidden_states, original_num_tokens + pad_size)
         hidden_states = torch.tensor_split(
             hidden_states,
             tp_size,
@@ -844,7 +844,7 @@ class AscendSharedExperts:
         original_num_tokens = shared_out.shape[0]
         pad_size = (tp_size - original_num_tokens % tp_size) % tp_size
         if pad_size > 0:
-            shared_out = F.pad(shared_out, (0, 0, 0, pad_size))
+            shared_out = pad_rows(shared_out, original_num_tokens + pad_size)
         return tensor_model_parallel_reduce_scatter(shared_out, dim=0)
 
     def prepare_input_async(
