@@ -132,15 +132,13 @@ def test_super_kernel_options_enabled():
 
 
 @pytest.mark.parametrize("entry", ["npugraph_ex", "fusion_pass", "missing_cache_file"])
-@pytest.mark.parametrize("has_triton", [True, False])
-def test_row_padding_rewrite_matches_cache_factor(monkeypatch, tmp_path, entry, has_triton):
+def test_row_padding_rewrite_before_compilation(monkeypatch, tmp_path, entry):
     opts = SimpleNamespace(
         enable_npugraph_ex=entry != "fusion_pass", enable_static_kernel=False, enable_super_kernel=False
     )
     monkeypatch.setattr(
         compiler_interface, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=opts)
     )
-    monkeypatch.setattr(compiler_interface, "HAS_TRITON", has_triton)
     monkeypatch.setattr(compiler_interface.torch_npu, "__version__", "test", raising=False)
     rewrite = MagicMock()
     monkeypatch.setattr(compiler_interface, "rewrite_output_row_padding", rewrite)
@@ -148,9 +146,7 @@ def test_row_padding_rewrite_matches_cache_factor(monkeypatch, tmp_path, entry, 
     backend_name = "npugraph_ex_compile" if opts.enable_npugraph_ex else "fusion_pass_compile"
     monkeypatch.setattr(compiler_interface, backend_name, backend)
     compiler = compiler_interface.AscendCompiler()
-    factors = compiler.compile_factors(MagicMock())
-    assert factors["triton_row_padding"] is has_triton
-    assert "small_row_padding" not in factors
+    compiler.compile_factors(MagicMock())
 
     graph = torch.fx.symbolic_trace(torch.nn.Identity())
     inputs = [torch.zeros(1)]
@@ -162,7 +158,4 @@ def test_row_padding_rewrite_matches_cache_factor(monkeypatch, tmp_path, entry, 
     assert compiled is torch.neg
     copied_graph = backend.call_args.args[0]
     assert copied_graph is not graph
-    if has_triton:
-        rewrite.assert_called_once_with(copied_graph)
-    else:
-        rewrite.assert_not_called()
+    rewrite.assert_called_once_with(copied_graph)
