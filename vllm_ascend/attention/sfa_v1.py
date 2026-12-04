@@ -618,6 +618,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.local_num_heads = self.num_heads
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
+        layer_parts = (self.layer_name or "").split(".")
+        main_layers = getattr(hf_config, "num_hidden_layers", None)
+        self._prefill_static_index_layer = (
+            getattr(hf_config, "model_type", None) == "glm_moe_dsa"
+            and kv_transfer_config is None
+            and isinstance(main_layers, int)
+            and len(layer_parts) > 2
+            and layer_parts[:2] == ["model", "layers"]
+            and layer_parts[2].isdecimal()
+            and int(layer_parts[2]) < main_layers
+        )
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
         config_candidates = (hf_config, hf_text_config)
         self.index_cache_enabled = _get_config_bool(
@@ -1431,6 +1442,21 @@ class AscendSFAImpl(MLAAttentionImpl):
         k_pe = kv_cache[1] if cache_mode == "TND" and not self.enable_sparse_sfa_c8 else None
         return hidden_states, ql_nope, q_pe, q_c, k_nope, k_pe
 
+    def _is_local_glm_prefill(self, attn_metadata: M) -> bool:
+        state = attn_metadata.attn_state
+        return (
+            type(self) is AscendSFAImpl
+            and self.use_torch_npu_lightning_indexer
+            and not self.enable_dsa_cp
+            and attn_metadata.dcp_context is None
+            and state
+            in (
+                AscendAttentionState.PrefillNoCache,
+                AscendAttentionState.PrefillCacheHit,
+                AscendAttentionState.ChunkedPrefill,
+            )
+        )
+
     def indexer_select_pre_process(
         self,
         x: torch.Tensor,
@@ -1671,6 +1697,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             AscendAttentionState.SpecDecoding,
         }
 
+        runtime_has_indexer = self.has_indexer
         if self.enable_sfa_prolog_v3 and attn_metadata.attn_state in (
             AscendAttentionState.DecodeOnly,
             AscendAttentionState.SpecDecoding,
@@ -1741,13 +1768,21 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
             assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
             q_c = self.q_a_layernorm(q_c)
+            local_glm_prefill = self._is_local_glm_prefill(attn_metadata)
+            if (
+                local_glm_prefill
+                and runtime_has_indexer
+                and self._prefill_static_index_layer
+                and self.skip_topk
+                and self.topk_indices_buffer is not None
+                and not self.enable_sparse_li_c8
+                and not self.enable_sparse_sfa_c8
+            ):
+                runtime_has_indexer = False
+                logger.info_once("GLM prefill optimization active: static IndexCache S-layer bypass")
 
-            if self.has_indexer:
-                k_li, k_li_scale = self.indexer_select_pre_process(
-                    x=hidden_states,
-                    cos=cos,
-                    sin=sin,
-                )
+            if runtime_has_indexer:
+                k_li, k_li_scale = self.indexer_select_pre_process(x=hidden_states, cos=cos, sin=sin)
             else:
                 k_li, k_li_scale = None, None
 
@@ -1885,14 +1920,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             if kv_cache is not None:
                 self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
 
-            if self.has_indexer:
+            if runtime_has_indexer:
                 assert k_li is not None
                 k_li = self._get_full_kv(k_li, attn_metadata)
 
         if kv_cache is not None and self.is_kv_producer:
             attn_metadata.reshape_cache_event = torch.npu.Event()
 
-        if kv_cache is not None and self.has_indexer:
+        if kv_cache is not None and runtime_has_indexer:
             assert k_li is not None
             if self.enable_sparse_sfa_c8:
                 dsa_k_cache_idx = 1
