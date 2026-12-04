@@ -79,6 +79,7 @@ if TYPE_CHECKING:
 
 # token count limits within bmm_transpose operator
 BMM_TRANS_MAX_SUPPORTED_TOKENS = 1024
+TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
 
 
 class _ByteGatherPart(NamedTuple):
@@ -1338,6 +1339,18 @@ class AscendSFAImpl(MLAAttentionImpl):
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
 
+        # Fold the supported input/output layout into the SFA Q projection.
+        if (
+            q_nope.dtype in (torch.float16, torch.bfloat16)
+            and self.W_UK_T.dtype == q_nope.dtype
+            and hasattr(torch_npu, "npu_transpose_batchmatmul")
+            and all(0 < size < TRANSPOSE_BMM_MAX_SUPPORTED_DIM for size in (*q_nope.shape, *self.W_UK_T.shape))
+        ):
+            result = torch_npu.npu_transpose_batchmatmul(
+                q_nope, self.W_UK_T, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2)
+            )
+            logger.info_once("[decode246] SFA Q projection fused layout active")
+            return result, q_pe
         # Convert from (B, N, P) to (N, B, P)
         q_nope = q_nope.transpose(0, 1)
         # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
