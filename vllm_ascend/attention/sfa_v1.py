@@ -44,6 +44,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.memcache_comm_fence import (
     record_attention_compute_start,
 )
+from vllm_ascend.ops.fused_moe.prefill_context import eager_prefill_context
 from vllm_ascend.ops.layer_shard_linear import (
     is_hidden_layer,
     post_process_after_loading_for_shard_weight_series,
@@ -1757,27 +1758,46 @@ class AscendSFAImpl(MLAAttentionImpl):
             weight_prefetch_method.maybe_prefetch_mla_or_sla_weight_in_current_stream(
                 inputs=self.fused_qkv_a_proj.weight, dependency=hidden_states
             )
-            if self.enable_sp and not self.enable_dsa_cp:
-                hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(
-                    hidden_states.contiguous(), need_gather_q_kv
-                )
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-            q_c, kv_no_split = qkv_lora.split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
-            assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
-            q_c = self.q_a_layernorm(q_c)
-            local_glm_prefill = self._is_local_glm_prefill(attn_metadata)
-            if (
-                local_glm_prefill
+            skip_prefill_indexer = (
+                self._is_local_glm_prefill(attn_metadata)
                 and runtime_has_indexer
                 and self._prefill_static_index_layer
                 and self.skip_topk
                 and self.topk_indices_buffer is not None
                 and not self.enable_sparse_li_c8
                 and not self.enable_sparse_sfa_c8
-            ):
+            )
+            # These predicates describe the common TP topology, layer
+            # configuration and batch, so every rank gathers the same width.
+            gather_projected = (
+                skip_prefill_indexer
+                and self.enable_sp
+                and need_gather_q_kv
+                and _EXTRA_CTX.flash_comm_v1_enabled
+                and self.tp_size > 1
+                and num_input_tokens > 0
+                and self.vllm_config.lora_config is None
+                and getattr(self.fused_qkv_a_proj, "disable_tp", False)
+                and self._is_w8a8_dynamic_linear(self.fused_qkv_a_proj)
+                and eager_prefill_context() is not None
+            )
+            if gather_projected:
+                qkv_lora = self.fused_qkv_a_proj(hidden_states.contiguous())[0]
+                qkv_lora = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(qkv_lora.contiguous(), True)
+                logger.info_once("GLM prefill optimization active: S-layer QKV projection before TP gather")
+            else:
+                if self.enable_sp and not self.enable_dsa_cp:
+                    hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(
+                        hidden_states.contiguous(), need_gather_q_kv
+                    )
+                qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            q_c, kv_no_split = qkv_lora.split(
+                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                dim=-1,
+            )
+            assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+            q_c = self.q_a_layernorm(q_c)
+            if skip_prefill_indexer:
                 runtime_has_indexer = False
                 logger.info_once("GLM prefill optimization active: static IndexCache S-layer bypass")
 
