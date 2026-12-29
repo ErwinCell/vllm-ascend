@@ -151,7 +151,8 @@ class MoECommMethod(ABC):
         moe_comm_method = _EXTRA_CTX.moe_comm_method
         assert moe_comm_method is not None, "Missing communication context"
 
-        before_dispatch_evt = torch.npu.current_stream().record_event()
+        record_stages = getattr(fused_experts_input.layer, "_skip_moe_milestones", False) is not True
+        before_dispatch_evt = torch.npu.current_stream().record_event() if record_stages else None
 
         token_dispatch_input = build_token_dispatch_input(
             fused_experts_input=fused_experts_input,
@@ -159,7 +160,7 @@ class MoECommMethod(ABC):
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
         shared_activation_overlap_start_evt = None
-        if self.shared_activation_overlaps_routed_gmm1:
+        if record_stages and self.shared_activation_overlaps_routed_gmm1:
             shared_activation_overlap_start_evt = torch.npu.current_stream().record_event()
 
         mlp_compute_input = build_mlp_compute_input(
@@ -177,7 +178,7 @@ class MoECommMethod(ABC):
         if shared_activation_overlap_start_evt is None:
             shared_activation_overlap_start_evt = before_gmm2_evt
 
-        before_combine_evt = torch.npu.current_stream().record_event()
+        before_combine_evt = torch.npu.current_stream().record_event() if record_stages else None
         routed_out = self.token_dispatcher.token_combine(
             hidden_states=mlp_output,
             combine_metadata=token_dispatch_output.combine_metadata,

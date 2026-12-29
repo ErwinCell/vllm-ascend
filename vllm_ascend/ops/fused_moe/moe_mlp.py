@@ -27,7 +27,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 def apply_moe_mlp(
     mlp_compute_input: MoEMlpComputeInput,
     quant_method,
-) -> tuple[torch.Tensor, torch.npu.Event]:
+) -> tuple[torch.Tensor, torch.npu.Event | None]:
     """
     Unified MoE MLP entry.
     Quant path is dispatched by each FusedMoEMethod with explicit typed kernel flags.
@@ -52,7 +52,9 @@ def apply_moe_mlp(
         hidden_states = _unified_apply_activation(mlp_compute_input, hidden_states, quant_method)
         hidden_states, act_out_scale = quant_method.apply_act_quant(mlp_compute_input, hidden_states)
 
-    before_gmm2_evt = torch.npu.current_stream().record_event()
+    before_gmm2_evt = None
+    if getattr(mlp_compute_input.layer, "_skip_moe_milestones", False) is not True:
+        before_gmm2_evt = torch.npu.current_stream().record_event()
     hidden_states = quant_method.apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
     return hidden_states, before_gmm2_evt
 

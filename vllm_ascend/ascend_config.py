@@ -413,6 +413,7 @@ class HostOptConfig:
     mtp_indices: HostMode = "off"
     mtp3_indices: HostMode = "off"
     mtp3_greedy: HostMode = "off"
+    moe_streams: StrictBool = False
     diagnostics: StrictBool = False
     arena_max_reqs: PositiveInt = 2048
     compact_greedy: StrictBool = False

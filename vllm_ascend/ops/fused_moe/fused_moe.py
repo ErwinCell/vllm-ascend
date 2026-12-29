@@ -24,11 +24,13 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
@@ -82,6 +84,9 @@ direct_register_custom_op(
 
 
 class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+    _skip_moe_milestones = False
+    _trace_moe_milestones = False
+
     def __init__(
         self,
         layer_name,
@@ -138,6 +143,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             if self._can_overlap_sp_shared_with(self.routed_input_transform):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
 
+        # Serial shared experts never wait on routed milestones. Keep this
+        # decision on the layer, not on the shared MoE communication object.
+        if isinstance(routed_experts, AscendRoutedExperts):
+            if self.ascend_shared_experts is not None and not self.ascend_shared_experts.multistream_overlap:
+                host = get_ascend_config().host_opt_config
+                self._skip_moe_milestones = host.moe_streams
+                self._trace_moe_milestones = host.moe_streams and host.diagnostics
+            routed_experts._skip_moe_milestones = self._skip_moe_milestones
         setup_moe_comm_method(self.moe_config)
         # Communication objects are shared across MoE layers. Keep the bound
         # activation with its owning layer when a later layer replaces them.
@@ -443,10 +456,15 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
     ) -> tuple[
         torch.Tensor,
-        torch.npu.Event,
-        torch.npu.Event,
+        torch.npu.Event | None,
+        torch.npu.Event | None,
         SubmittedSharedExpertGateUp | None,
     ]:
+        if self._skip_moe_milestones:
+            if self.is_internal_router:
+                router_input = self._prepare_router_input(shared_hidden_states, router_logits)
+                router_logits = self._apply_router_linear(router_input)
+            return router_logits, None, None, None
         if self.is_internal_router:
             router_input = self._prepare_router_input(shared_hidden_states, router_logits)
             # Release shared Vector/AIV preparation after any external FP32
@@ -537,4 +555,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
                 )
+            if self._trace_moe_milestones and not milestones.has_fine_grained_stage_events:
+                logger.info_once("P0-4 MoE serial milestones skipped")
+                self._trace_moe_milestones = False
             return shared_out, routed_out

@@ -1920,7 +1920,10 @@ class NPUModelRunner(GPUModelRunner):
             counts_cpu = self.valid_sampled_token_count_cpu
             assert counts_cpu is not None
             counts_cpu[: counts.shape[0]].copy_(counts, non_blocking=True)
-            self.valid_sampled_token_count_event.record()
+            if self.ascend_config.host_opt_config.moe_streams:
+                self.valid_sampled_token_count_event.record(self.valid_sampled_token_count_copy_stream)
+            else:
+                self.valid_sampled_token_count_event.record()
 
         if self.use_async_spec_decode:
             # Stash for GPU-side correction in _prepare_inputs.
