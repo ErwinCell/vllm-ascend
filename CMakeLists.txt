@@ -101,6 +101,17 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+
+# The stable Py_buffer API was added in CPython 3.11.
+run_python(HOST_OPT_SUPPORTED
+  "import sys, sysconfig; print(int(sys.version_info >= (3, 11) and not sysconfig.get_config_var('Py_GIL_DISABLED')))"
+  "Failed to check host extension support")
+if(HOST_OPT_SUPPORTED)
+  add_library(_host_opt_native MODULE csrc/host_opt/host_opt_native.cpp)
+  set_target_properties(_host_opt_native PROPERTIES PREFIX "")
+  add_dependencies(vllm_ascend_C _host_opt_native)
+  install(TARGETS _host_opt_native DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)

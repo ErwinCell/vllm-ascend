@@ -128,7 +128,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
+    AscendAttentionMetadataBuilder,
+    AscendAttentionState,
+)
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -234,6 +238,9 @@ from vllm_ascend.worker.device_metadata import (
     DeviceMetadataTask,
     DeviceMetadataTaskProvider,
 )
+from vllm_ascend.worker.host_opt.greedy import CompactGreedy, GreedyTokenOutput
+from vllm_ascend.worker.host_opt.mtp3 import MTPFastPath
+from vllm_ascend.worker.host_opt.paths import HostPaths, can_skip_gather
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 from vllm_ascend.worker.utils import (
@@ -348,7 +355,7 @@ class ExecuteModelState(NamedTuple):
     sample_tokens(), after execute_model() returns None."""
 
     scheduler_output: "SchedulerOutput"
-    logits: torch.Tensor
+    logits: torch.Tensor | GreedyTokenOutput
     spec_decode_metadata: SpecDecodeMetadata | None
     spec_decode_common_attn_metadata: AscendCommonAttentionMetadata | None
     hidden_states: torch.Tensor
@@ -366,6 +373,9 @@ class NPUModelRunner(GPUModelRunner):
     # standardized backing allocation. The default runner preserves that
     # contract for its layer/block-compact Attention+Mamba path.
     supports_standardized_shared_kv_backing = True
+    host_opt: HostPaths | None = None
+    mtp_opt: MTPFastPath | None = None
+    compact_greedy: CompactGreedy | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Must be set before super().__init__() because parent init may call
@@ -1302,6 +1312,9 @@ class NPUModelRunner(GPUModelRunner):
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
         self.input_batch.block_table.commit_block_table(num_reqs)
+        host = self.host_opt
+        arena = host is not None and host.arena is not None
+        host_positions = arena and host.positions
 
         req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
 
@@ -1372,27 +1385,31 @@ class NPUModelRunner(GPUModelRunner):
 
         self.query_lens = torch.from_numpy(num_scheduled_tokens)
 
-        # Get token indices.
-        # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-        # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
-        # where M is the max_model_len.
-        token_indices = positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
-        token_indices_tensor = torch.from_numpy(token_indices)
-        # Prepare input_ids.
-        # NOTE(woosuk): We use torch.index_select instead of np.take here
-        # because torch.index_select is much faster than np.take for large
-        # tensors.
-        torch.index_select(
-            self.input_batch.token_ids_cpu_tensor.flatten(),
-            0,
-            token_indices_tensor,
-            out=self.input_ids.cpu[:total_num_scheduled_tokens],
+        skip_gather = host is not None and host.inputs and can_skip_gather(
+            self, scheduler_output, num_reqs, total_num_scheduled_tokens
         )
-        if self.enable_prompt_embeds:
-            is_token_ids = self.input_batch.is_token_ids_tensor.flatten()
+        if not skip_gather:
+            # Get token indices.
+            # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+            # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
+            # where M is the max_model_len.
+            token_indices = positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
+            token_indices_tensor = torch.from_numpy(token_indices)
+            # Prepare input_ids.
+            # NOTE(woosuk): We use torch.index_select instead of np.take here
+            # because torch.index_select is much faster than np.take for large
+            # tensors.
             torch.index_select(
-                is_token_ids, 0, token_indices_tensor, out=self.is_token_ids.cpu[:total_num_scheduled_tokens]
+                self.input_batch.token_ids_cpu_tensor.flatten(),
+                0,
+                token_indices_tensor,
+                out=self.input_ids.cpu[:total_num_scheduled_tokens],
             )
+            if self.enable_prompt_embeds:
+                is_token_ids = self.input_batch.is_token_ids_tensor.flatten()
+                torch.index_select(
+                    is_token_ids, 0, token_indices_tensor, out=self.is_token_ids.cpu[:total_num_scheduled_tokens]
+                )
 
         # Because we did not pre-allocate a massive prompt_embeds CPU tensor on
         # the InputBatch, we need to fill in the prompt embeds into the expected
@@ -1434,7 +1451,8 @@ class NPUModelRunner(GPUModelRunner):
 
         self.query_start_loc.np[0] = 0
         self.query_start_loc.np[1 : num_reqs + 1] = cu_num_tokens
-        self.query_start_loc.copy_to_gpu()
+        if not arena:
+            self.query_start_loc.copy_to_gpu()
 
         # Now, query_start_loc is padded.
         # But gdn needs an unpadded one.
@@ -1459,10 +1477,17 @@ class NPUModelRunner(GPUModelRunner):
         self.optimistic_seq_lens_cpu[num_reqs:].fill_(0)
 
         # Fill unused with -1. Needed for reshape_and_cache in attention_cp
-        self.query_start_loc.gpu[num_reqs + 1 :].fill_(-1)
+        if not arena:
+            self.query_start_loc.gpu[num_reqs + 1 :].fill_(-1)
 
         # Copy the tensors to the NPU.
-        self._prepare_input_ids(scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens)
+        copied_row = skip_gather and host.copy_mtp_row(self, num_reqs, total_num_scheduled_tokens)
+        if not copied_row:
+            self._prepare_input_ids(scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens)
+        if host is not None and host.inputs:
+            if skip_gather and host.verify("inputs"):
+                host.verify_input(self, num_reqs, total_num_scheduled_tokens)
+            host.record("inputs", skip_gather)
         # Calculate M-RoPE positions.
         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
         if self.uses_mrope:
@@ -1484,10 +1509,10 @@ class NPUModelRunner(GPUModelRunner):
         discard_request_indices = np.nonzero(discard_requests_mask)[0]
         self.num_discarded_requests = len(discard_request_indices)
         self.discard_request_indices.np[: self.num_discarded_requests] = discard_request_indices
-        self.discard_request_indices.copy_to_gpu(self.num_discarded_requests)
-
         self.discard_request_mask.np[:num_reqs] = discard_requests_mask
-        self.discard_request_mask.copy_to_gpu(num_reqs)
+        if not arena:
+            self.discard_request_indices.copy_to_gpu(self.num_discarded_requests)
+            self.discard_request_mask.copy_to_gpu(num_reqs)
 
         # Sync num_accepted_tokens from CPU (set by
         # _update_states_after_model_execute for hybrid models).
@@ -1527,19 +1552,22 @@ class NPUModelRunner(GPUModelRunner):
                 self.prev_num_draft_tokens.gpu,
                 computed_token_tensor_cpu,
             )
-        else:
+        elif not arena or host.arena.device_corrected:
             self.num_computed_tokens[:num_reqs].copy_(
                 self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
                 non_blocking=True,
             )
 
-        self.req_indices.np[:total_num_scheduled_tokens] = req_indices
-        self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+        if not host_positions or host.verify("positions"):
+            self.req_indices.np[:total_num_scheduled_tokens] = req_indices
+            self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+            self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
         req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
-
-        self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
         self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
-        self.num_scheduled_tokens.copy_to_gpu(num_reqs)
+        if arena:
+            host.upload(self, num_scheduled_tokens, req_indices, positions_np)
+        else:
+            self.num_scheduled_tokens.copy_to_gpu(num_reqs)
         num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
 
         dcp_manager = getattr(self, "dcp_manager", None)
@@ -1582,7 +1610,7 @@ class NPUModelRunner(GPUModelRunner):
                 positions_ready_on_device=False,
             )
 
-        if cp_async_rebuild.positions_ready_on_device:
+        if host_positions or cp_async_rebuild.positions_ready_on_device:
             pass
         elif cp_async_rebuild.rebuilt:
             # The async rebuild computed corrected positions on CPU.
@@ -1600,10 +1628,11 @@ class NPUModelRunner(GPUModelRunner):
                 + self.query_pos.gpu[:total_num_scheduled_tokens]
             )
 
-        self.seq_lens[:num_reqs] = (
-            self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
-        )
-        self.seq_lens[num_reqs:].fill_(0)
+        if not host_positions:
+            self.seq_lens[:num_reqs] = (
+                self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+            )
+            self.seq_lens[num_reqs:].fill_(0)
 
         # In async spec decode mode, optimistic_seq_lens_cpu assumes all
         # tokens from the previous speculative step were accepted. Correct it
@@ -1619,11 +1648,12 @@ class NPUModelRunner(GPUModelRunner):
         if self._needs_seq_lens_cpu_sync and async_spec_decode_active:
             self._correct_optimistic_seq_lens_cpu(num_reqs)
 
-        self.input_batch.block_table.compute_slot_mapping(
-            num_reqs,
-            self.query_start_loc.gpu[: num_reqs + 1],
-            self.positions[:total_num_scheduled_tokens],
-        )
+        if not host_positions:
+            self.input_batch.block_table.compute_slot_mapping(
+                num_reqs,
+                self.query_start_loc.gpu[: num_reqs + 1],
+                self.positions[:total_num_scheduled_tokens],
+            )
 
         if self.use_async_spec_decode and self.uses_mrope:
             drift = self.num_computed_tokens[req_indices_gpu].to(
@@ -1666,10 +1696,12 @@ class NPUModelRunner(GPUModelRunner):
                 else:
                     num_decode_draft_tokens[req_idx] = -1
 
-            spec_decode_metadata = self._calc_spec_decode_metadata(
-                num_draft_tokens,
-                cu_num_tokens,
-            )
+            if self.mtp_opt is not None:
+                spec_decode_metadata = self.mtp_opt.prepare(
+                    self, scheduler_output, num_draft_tokens, num_decode_draft_tokens, cu_num_tokens
+                )
+            else:
+                spec_decode_metadata = self._calc_spec_decode_metadata(num_draft_tokens, cu_num_tokens)
             logits_indices = spec_decode_metadata.logits_indices
             num_sampled_tokens = num_draft_tokens + 1
 
@@ -2305,6 +2337,9 @@ class NPUModelRunner(GPUModelRunner):
                         ):
                             req_state.prev_num_draft_len = 0
 
+                # Update admission on every broadcast, including finish-only steps.
+                if self.compact_greedy is not None:
+                    self.compact_greedy.update(scheduler_output)
                 # Update persistent batch states.
                 deferred_state_corrections_fn = self._update_states(
                     scheduler_output
@@ -2632,7 +2667,12 @@ class NPUModelRunner(GPUModelRunner):
                     return output
 
                 sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
+                if self.compact_greedy is not None:
+                    logits = self.compact_greedy.select(
+                        self, sample_hidden_states, scheduler_output, cudagraph_mode, max_num_scheduled_tokens
+                    )
+                else:
+                    logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -2802,6 +2842,10 @@ class NPUModelRunner(GPUModelRunner):
 
         # Apply structured output bitmasks if present.
         if grammar_output is not None:
+            if self.mtp_opt is not None:
+                self.mtp_opt.cancel()
+            if isinstance(logits, GreedyTokenOutput):
+                raise RuntimeError("Unexpected grammar for an admitted greedy batch")
             # here we are different from gpu_model_runner,
             # the apply_grammar_bitmask uses torch.compile to optimize this,ascend does not support it now
             logits_dtype = logits.dtype
@@ -2811,6 +2855,8 @@ class NPUModelRunner(GPUModelRunner):
 
         with record_function_or_nullcontext("sample_token"):
             sampler_output = self._sample(logits, spec_decode_metadata)
+            if isinstance(logits, GreedyTokenOutput):
+                logits = None
 
         if self.need_accepted_tokens:
             if self.sampling_done_event is None:
@@ -2973,6 +3019,8 @@ class NPUModelRunner(GPUModelRunner):
     def _sample(self, logits, spec_decode_metadata):
         # Sample the next token and get logprobs if needed.
         self.input_batch.update_async_output_token_ids()
+        if isinstance(logits, GreedyTokenOutput):
+            return self.compact_greedy.consume(self, logits, spec_decode_metadata)
         sampling_metadata = self.input_batch.sampling_metadata
         if spec_decode_metadata is None:
             if lmhead_tp_enable() and logits is not None:
@@ -2985,6 +3033,10 @@ class NPUModelRunner(GPUModelRunner):
         if lmhead_tp_enable() and logits is not None:
             logits = logits[: len(spec_decode_metadata.logits_indices)]
         draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
+        if self.mtp_opt is not None and self.mtp_opt.greedy:
+            verified = self.mtp_opt.sample(self, logits, spec_decode_metadata, draft_probs)
+            if verified is not None:
+                return verified
         sampler_output = self.rejection_sampler(
             spec_decode_metadata,
             draft_probs,
@@ -3094,33 +3146,40 @@ class NPUModelRunner(GPUModelRunner):
         # the sampled tokens back, because there's no direct communication
         # between the first-stage worker and the last-stage worker.
         req_ids = self.input_batch.req_ids
-        for req_idx in range(num_sampled_tokens):
-            if self.use_async_scheduling:
-                sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
-            else:
-                sampled_ids = valid_sampled_token_ids[req_idx]
+        committed = self.host_opt is not None and self.host_opt.bookkeeping and self.host_opt.commit(
+            self,
+            None if self.use_async_scheduling else valid_sampled_token_ids,
+            invalid_req_indices_set if self.use_async_scheduling else None,
+            num_sampled_tokens,
+        )
+        if not committed:
+            for req_idx in range(num_sampled_tokens):
+                if self.use_async_scheduling:
+                    sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
+                else:
+                    sampled_ids = valid_sampled_token_ids[req_idx]
 
-            num_sampled_ids: int = len(sampled_ids) if sampled_ids else 0
+                num_sampled_ids: int = len(sampled_ids) if sampled_ids else 0
 
-            if not sampled_ids:
-                continue
+                if not sampled_ids:
+                    continue
 
-            start_idx = self.input_batch.num_tokens_no_spec[req_idx]
-            end_idx = start_idx + num_sampled_ids
-            assert end_idx <= self.max_model_len, (
-                "Sampled token IDs exceed the max model length. "
-                f"Total number of tokens: {end_idx} > max_model_len: "
-                f"{self.max_model_len}"
-            )
+                start_idx = self.input_batch.num_tokens_no_spec[req_idx]
+                end_idx = start_idx + num_sampled_ids
+                assert end_idx <= self.max_model_len, (
+                    "Sampled token IDs exceed the max model length. "
+                    f"Total number of tokens: {end_idx} > max_model_len: "
+                    f"{self.max_model_len}"
+                )
 
-            self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = sampled_ids
-            self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
-            self.input_batch.num_tokens_no_spec[req_idx] = end_idx
-            self.input_batch.num_tokens[req_idx] = end_idx
+                self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = sampled_ids
+                self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
+                self.input_batch.num_tokens_no_spec[req_idx] = end_idx
+                self.input_batch.num_tokens[req_idx] = end_idx
 
-            req_id = req_ids[req_idx]
-            req_state = self.requests[req_id]
-            req_state.output_token_ids.extend(sampled_ids)
+                req_id = req_ids[req_idx]
+                req_state = self.requests[req_id]
+                req_state.output_token_ids.extend(sampled_ids)
 
         # logprobs_lists is already set above:
         # - max_gen_len == 1: logprobs_tensors.tolists() (no cu_num_tokens)
@@ -3762,6 +3821,8 @@ class NPUModelRunner(GPUModelRunner):
             )
 
             extra_attn_metadata_args: dict[str, Any] = {}
+            if self.host_opt is not None and self.host_opt.metadata and type(builder) is AscendAttentionMetadataBuilder:
+                extra_attn_metadata_args["host_opt"] = self.host_opt
             if isinstance(builder, GDNAttentionMetadataBuilder) and not is_gdn_noop:
                 assert ubid is None, "UBatching not supported with GDN yet"
                 extra_attn_metadata_args["num_actual_reqs"] = num_reqs
@@ -4387,6 +4448,7 @@ class NPUModelRunner(GPUModelRunner):
             start_nz_warm_thread,
         )
 
+        self._invalidate_compact_greedy()
         # Overlap the one-off NZ cast and Triton compile with weight I/O.
         # Every model goes through here. Both threads are joined before this
         # method returns, which is before memory profiling.
@@ -4620,6 +4682,15 @@ class NPUModelRunner(GPUModelRunner):
         )
         self.kernel_block_sizes = kernel_block_sizes
         self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
+        # Bind to the final input batch before any ACL graph captures its addresses.
+        config = self.ascend_config.host_opt_config
+        if type(self) is NPUModelRunner:
+            if config.enabled:
+                self.host_opt = HostPaths(self, config)
+            if config.mtp_enabled:
+                self.mtp_opt = MTPFastPath(self, config)
+            if config.compact_greedy:
+                self.compact_greedy = CompactGreedy(self, config)
         if self.sparse_kv_offload_enabled:
             self.sparse_kv_offload_manager = init_sparse_kv_offload_manager(
                 self.vllm_config,
@@ -6441,7 +6512,35 @@ class NPUModelRunner(GPUModelRunner):
         if mgr is not None and self.update_stream is not None:
             mgr.update_stream = self.update_stream
 
+        if self.compact_greedy is not None:
+            cuda_graph_size += self.compact_greedy.capture(self)
         return cuda_graph_size
+
+    def host_opt_status(self) -> dict:
+        """Return runner-local verification counters without reading device data."""
+        status = {}
+        if self.host_opt is not None:
+            status.update(self.host_opt.stats)
+            status.update(active=self.host_opt.active(), reasons=self.host_opt.reasons)
+        if self.mtp_opt is not None:
+            status.update(mtp_active=self.mtp_opt.active(), mtp_stats=self.mtp_opt.stats)
+            if self.mtp_opt.index_key == "mtp3_indices":
+                status.update(mtp3_active=status["mtp_active"], mtp3_stats=status["mtp_stats"])
+        if self.compact_greedy is not None:
+            status.update(self.compact_greedy.status())
+        return status
+
+    def reload_weights(self, *args, **kwargs):
+        self._invalidate_compact_greedy()
+        return super().reload_weights(*args, **kwargs)
+
+    def _invalidate_compact_greedy(self) -> None:
+        if self.compact_greedy is None:
+            return
+        if self.execute_model_state is not None and isinstance(self.execute_model_state.logits, GreedyTokenOutput):
+            raise RuntimeError("Consume pending greedy tokens before reloading weights")
+        self.compact_greedy.invalidate()
+        self.compact_greedy = None
 
     def _prepare_multimodal_fields(self):
         """

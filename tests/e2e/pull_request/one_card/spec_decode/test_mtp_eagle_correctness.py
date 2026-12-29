@@ -97,3 +97,34 @@ def test_deepseek_mtp(
 
     cleanup_dist_env_and_memory()
     del spec_llm
+
+
+@pytest.mark.parametrize("model_name", MODELS)
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+def test_async_mtp_single_request_input_assembly(model_name: str, k: int):
+    """Check live device IDs and packed metadata across repeated BS1 decode steps."""
+    with VllmRunner(
+        model_name,
+        max_num_seqs=1,
+        max_model_len=2000,
+        gpu_memory_utilization=0.7,
+        distributed_executor_backend="mp",
+        async_scheduling=True,
+        enable_expert_parallel=True,
+        speculative_config={"method": "mtp", "num_speculative_tokens": k, "disable_padded_drafter_batch": False},
+        additional_config={
+            "host_opt_config": {"inputs": "verify", "arena": "verify", "mtp_indices": "verify", "diagnostics": True}
+        },
+        compilation_config=CompilationConfig(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[k + 1]),
+    ) as runner:
+        # Verification compares the copied IDs against the previous sample
+        # and draft row, and checks the entire arena after the upload.
+        runner.generate(["The capital of France is"], SamplingParams(temperature=0, max_tokens=32, ignore_eos=True))
+        [(copied, counters)] = runner.model.collective_rpc(
+            lambda worker: (worker.model_runner.host_opt._reported_row_copy, worker.model_runner.host_opt_status())
+        )
+        assert copied
+        assert counters["inputs"]["verified"] > 1
+        assert counters["arena"]["verified"] > 1
+        assert counters["mtp_stats"]["mtp_indices"]["verified"] > 1
+        assert not counters["mtp_active"]["mtp3_greedy"]

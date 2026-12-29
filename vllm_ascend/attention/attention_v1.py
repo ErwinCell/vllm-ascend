@@ -65,6 +65,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.utils import MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE, is_minimax_m3_fp8_kv_cache
+from vllm_ascend.worker.host_opt.paths import HostPaths
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -328,15 +329,12 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
+        host_opt: HostPaths | None = None,
     ) -> AscendMetadata:
         expanded_slot_mapping = common_attn_metadata.slot_mapping if self.pcp_enabled else None
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
-
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = self._split_decodes_and_prefills(
-            common_attn_metadata
-        )
 
         block_table = common_attn_metadata.block_table_tensor
 
@@ -358,11 +356,44 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         # Get attn_mask from singleton AttentionMaskBuilder
         attn_mask = self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config)
 
-        # TODO: Yet another unnecessary H2D while we already have a query_start_loc on device
-        query_start_loc = query_start_loc_cpu.pin_memory().to(self.device, non_blocking=True)
-
-        actual_seq_lengths_q = query_start_loc_cpu[1:].tolist()
-        seq_lens_list = seq_lens.tolist()
+        packed = None
+        if (
+            host_opt is not None
+            and not self.pcp_enabled
+            and not common_prefix_len
+            and common_attn_metadata.context_parallel_metadata is None
+            and seq_lens.device.type == query_start_loc_cpu.device.type == "cpu"
+            and seq_lens.dtype == query_start_loc_cpu.dtype == torch.int32
+            and common_attn_metadata.query_start_loc.shape == query_start_loc_cpu.shape
+            and not isinstance(self.kv_cache_spec, CrossAttentionSpec)
+        ):
+            packed = host_opt.native.build_metadata(
+                query_start_loc_cpu.numpy(),
+                seq_lens.numpy(),
+                num_actual_tokens,
+                common_attn_metadata.max_query_len,
+                self.decode_threshold,
+            )
+        if packed is None:
+            split = self._split_decodes_and_prefills(common_attn_metadata)
+            query_start_loc = query_start_loc_cpu.pin_memory().to(self.device, non_blocking=True)
+            actual_seq_lengths_q = query_start_loc_cpu[1:].tolist()
+            seq_lens_list = seq_lens.tolist()
+        else:
+            split, actual_seq_lengths_q, seq_lens_list = packed
+            query_start_loc = common_attn_metadata.query_start_loc
+            if host_opt.verify("metadata"):
+                reference = (
+                    self._split_decodes_and_prefills(common_attn_metadata),
+                    query_start_loc_cpu[1:].tolist(),
+                    seq_lens.tolist(),
+                )
+                if packed != reference:
+                    raise RuntimeError("Host FIA metadata differs from the reference")
+                torch.testing.assert_close(query_start_loc.cpu(), query_start_loc_cpu)
+        if host_opt is not None:
+            host_opt.record("metadata", packed is not None)
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split
         # Sequence-parallel (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
         # constraint (sum of q lengths == hidden_states.shape[0]), bumping the

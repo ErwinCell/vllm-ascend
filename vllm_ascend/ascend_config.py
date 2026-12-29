@@ -23,7 +23,7 @@ import os
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, PositiveInt, StrictBool, StrictInt, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -395,6 +395,70 @@ class RlConfig:
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
 
 
+HostMode = Literal["off", "on", "verify"]
+HOST_PATHS = ("inputs", "arena", "positions", "bookkeeping", "metadata")
+
+
+@config(config=ConfigDict(frozen=True))
+class HostOptConfig:
+    """Optional V1 host preparation, compact greedy selection and graph capture."""
+
+    mode: HostMode = "off"
+    inputs: HostMode | None = None
+    arena: HostMode | None = None
+    positions: HostMode | None = None
+    bookkeeping: HostMode | None = None
+    metadata: HostMode | None = None
+    # Separate opt-ins so existing mode=on deployments keep their original behavior.
+    mtp_indices: HostMode = "off"
+    mtp3_indices: HostMode = "off"
+    mtp3_greedy: HostMode = "off"
+    diagnostics: StrictBool = False
+    arena_max_reqs: PositiveInt = 2048
+    compact_greedy: StrictBool = False
+    sample_logits_graph: StrictBool = False
+    graph_scope: Literal["decode", "all_admitted"] = "decode"
+    graph_capture_sizes: tuple[StrictInt, ...] | None = None
+    graph_max_bytes: PositiveInt = 64 * 1024 * 1024
+
+    @field_validator("mode", *HOST_PATHS, "mtp_indices", "mtp3_indices", "mtp3_greedy", mode="before")
+    @classmethod
+    def _normalize_mode(cls, value):
+        return value.lower() if isinstance(value, str) else value
+
+    @field_validator("graph_capture_sizes")
+    @classmethod
+    def _normalize_sizes(cls, sizes):
+        if sizes is None:
+            return None
+        if not sizes or min(sizes) <= 0:
+            raise ValueError("graph_capture_sizes must contain positive integers")
+        return tuple(sorted(set(sizes)))
+
+    @model_validator(mode="after")
+    def _validate_options(self):
+        if self.mtp_indices != "off" and self.mtp3_indices != "off":
+            raise ValueError("Enable only one of mtp_indices and mtp3_indices")
+        if self.sample_logits_graph and not self.compact_greedy:
+            raise ValueError("sample_logits_graph requires compact_greedy")
+        return self
+
+    @property
+    def enabled(self) -> bool:
+        return any(self.path_mode(name) != "off" for name in HOST_PATHS) or self.mtp_enabled
+
+    @property
+    def mtp_enabled(self) -> bool:
+        return self.mtp_indices != "off" or self.mtp3_enabled
+
+    @property
+    def mtp3_enabled(self) -> bool:
+        return self.mtp3_indices != "off" or self.mtp3_greedy != "off"
+
+    def path_mode(self, name: str) -> HostMode:
+        return getattr(self, name) or self.mode
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -621,6 +685,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    host_opt_config: HostOptConfig = dataclasses.field(default_factory=HostOptConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
